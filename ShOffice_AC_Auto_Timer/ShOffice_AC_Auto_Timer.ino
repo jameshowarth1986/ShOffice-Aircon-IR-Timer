@@ -517,7 +517,7 @@ const char history_html[] PROGMEM = R"rawliteral(
 
       const pts = (payload.points || []).slice().reverse();
       if (pts.length === 0) {
-        container.innerHTML = '<div class="empty-msg">No 15-minute intervals logged yet.<br>Readings record at :00, :15, :30, and :45.</div>';
+        container.innerHTML = '<div class="empty-msg">No 5-minute intervals logged yet.<br>Readings record automatically every 5 minutes.</div>';
         return;
       }
 
@@ -1090,13 +1090,14 @@ void loop() {
 
 void logTemperatureHistory() {
 #ifndef USE_DUMMY_HISTORY
-  // Wait until NTP time is synced and a valid temperature reading exists
-  if (!TimeSyncSuccessBool || currentTemp == 0 || currentTemp == 99) return;
+  if (currentTemp == 0 || currentTemp == 99) return;
 
   struct tm now;
-  if (!getLocalTime(&now, 0)) return;
+  // Wait until NTP time has synced (tm_year is years since 1900; > 100 means year > 2000)
+  if (!getLocalTime(&now, 0) || now.tm_year < 100) return;
+  TimeSyncSuccessBool = true;
 
-  // Check if current minute is a multiple of 5 (00, 05, 10, ...) and hasn't been logged yet
+  // Log every 5 minutes (00, 05, 10, ...) once per minute
   if ((now.tm_min % 5 == 0) && (now.tm_min != lastLoggedMinute)) {
     lastLoggedMinute = now.tm_min;
 
@@ -1108,7 +1109,10 @@ void logTemperatureHistory() {
       historyCount++;
     }
 
-    Serial.printf("Logged History [%s]: %.1f C (Total points: %d)\n", tempHistory[(historyHead + HISTORY_SIZE - 1) % HISTORY_SIZE].timeStr, currentTemp, historyCount);
+    Serial.printf("Logged History [%s]: %.1f C (Total points: %d)\n",
+                  tempHistory[(historyHead + HISTORY_SIZE - 1) % HISTORY_SIZE].timeStr,
+                  currentTemp,
+                  historyCount);
   }
 #endif
 }
