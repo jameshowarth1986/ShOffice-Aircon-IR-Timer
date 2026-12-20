@@ -52,17 +52,18 @@ float currentHum = 0;
 int AM2320UpdateIntervalPrevious = 0;
 int AM2320UpdateInterval = 10000;
 
-// --- 4b. 24-Hour Temperature History Buffer (96 points = 24h @ 15-min intervals) ---
-//#define USE_DUMMY_HISTORY  // <--- COMMENT OUT THIS LINE TO DISABLE DUMMY DATA
+// --- 4b. 48-Hour Temperature History Buffer (576 points = 48h @ 5-min intervals) ---
+//#define USE_DUMMY_HISTORY  // <--- UNCOMMENT TO ENABLE DUMMY DATA
 
-const int HISTORY_SIZE = 96;
+const int HISTORY_SIZE = 576;
+const int HISTORY_24H_POINTS = 288;
 struct TempRecord {
   char timeStr[6]; // "HH:MM"
   float temp;
 };
 TempRecord tempHistory[HISTORY_SIZE];
 int historyHead = 0;          // Points to next write index
-int historyCount = 0;         // Number of valid records stored (0 to 96)
+int historyCount = 0;         // Number of valid records stored (0 to 576)
 int lastLoggedMinute = -1;    // Prevents duplicate logging within the same minute
 
 // --- 5. Parameters & Web Input Storage ---
@@ -436,6 +437,9 @@ const char history_html[] PROGMEM = R"rawliteral(
     }
     .btn-primary { background: var(--text-main); color: #FFFFFF; }
     .btn-secondary { background: #E2E8F0; color: var(--text-main); }
+    .range-toggle { display: flex; background: #F1F5F9; padding: 4px; border-radius: 12px; gap: 4px; margin-bottom: 14px; }
+    .range-btn { flex: 1; border: none; background: transparent; padding: 8px; border-radius: 8px; font-size: 0.85rem; font-weight: 700; color: var(--text-muted); cursor: pointer; }
+    .range-btn.active { background: #FFFFFF; color: var(--text-main); box-shadow: 0 2px 4px rgba(0,0,0,0.04); }
   </style>
 </head>
 <body>
@@ -444,6 +448,10 @@ const char history_html[] PROGMEM = R"rawliteral(
       <div class="header">
         <h1>Temperature History</h1>
         <div class="subtitle">Tap or drag across the graph for exact readings</div>
+      </div>
+      <div class="range-toggle">
+        <button class="range-btn active" id="btn-24h" onclick="setRange(24)">24 Hours</button>
+        <button class="range-btn" id="btn-48h" onclick="setRange(48)">48 Hours</button>
       </div>
 
       <div class="legend-row">
@@ -664,8 +672,17 @@ const char history_html[] PROGMEM = R"rawliteral(
       });
     };
 
+    let selectedHours = 24;
+
+    const setRange = (hours) => {
+      selectedHours = hours;
+      document.getElementById('btn-24h').classList.toggle('active', hours === 24);
+      document.getElementById('btn-48h').classList.toggle('active', hours === 48);
+      loadHistory();
+    };
+
     const loadHistory = () => {
-      fetch('/history-data')
+      fetch('/history-data?hours=' + selectedHours)
         .then(r => r.json())
         .then(data => renderInteractiveChart(data))
         .catch(() => {
@@ -746,18 +763,19 @@ void notFound(AsyncWebServerRequest* request) {
 #ifdef USE_DUMMY_HISTORY
 void populateDummyHistory() {
   for (int i = 0; i < HISTORY_SIZE; i++) {
-    int totalMinutes = i * 15;
-    int h = totalMinutes / 60;
+    int totalMinutes = i * 5;
+    int h = (totalMinutes / 60) % 24;
     int m = totalMinutes % 60;
     snprintf(tempHistory[i].timeStr, sizeof(tempHistory[i].timeStr), "%02d:%02d", h, m);
 
-    // Smooth curve: 10.0°C at 00:00 -> 22.0°C at 12:00 (index 48) -> 10.0°C at 23:45
-    float progress = (i <= 48) ? (i / 48.0f) : ((96 - i) / 48.0f);
+    // Smooth wave across 48h: 10.0°C -> 22.0°C -> 10.0°C each day
+    int dayIdx = i % HISTORY_24H_POINTS;
+    float progress = (dayIdx <= 144) ? (dayIdx / 144.0f) : ((HISTORY_24H_POINTS - dayIdx) / 144.0f);
     tempHistory[i].temp = 10.0f + (12.0f * progress);
   }
   historyHead = 0;
   historyCount = HISTORY_SIZE;
-  Serial.println("Dummy 24h temperature history loaded.");
+  Serial.println("Dummy 48h temperature history loaded.");
 }
 #endif
 
@@ -785,13 +803,21 @@ void setup() {
     request->send_P(200, "text/html", history_html);
   });
 
-  // JSON Endpoint serving the 96-point circular buffer + Target & Schedule metadata
+  // JSON Endpoint serving the last 24h (288 pts) or 48h (576 pts)
   server.on("/history-data", HTTP_GET, [](AsyncWebServerRequest* request) {
+    int maxPoints = HISTORY_24H_POINTS;
+    if (request->hasParam("hours") && request->getParam("hours")->value().toInt() == 48) {
+      maxPoints = HISTORY_SIZE;
+    }
+
+    int pointsToSend = (historyCount < maxPoints) ? historyCount : maxPoints;
+    int startIdx = (historyHead - pointsToSend + HISTORY_SIZE) % HISTORY_SIZE;
+
     char startStr[6];
     snprintf(startStr, sizeof(startStr), "%02d:%02d", AC_Turn_On_Time_Hour, AC_Turn_On_Time_Minute);
 
     String json;
-    json.reserve(2600);
+    json.reserve((pointsToSend * 25) + 120);
     json += "{\"current\":";
     json += String(currentTemp, 1);
     json += ",\"target\":";
@@ -802,8 +828,7 @@ void setup() {
     json += (runSystem ? "true" : "false");
     json += ",\"points\":[";
 
-    int startIdx = (historyCount == HISTORY_SIZE) ? historyHead : 0;
-    for (int i = 0; i < historyCount; i++) {
+    for (int i = 0; i < pointsToSend; i++) {
       int idx = (startIdx + i) % HISTORY_SIZE;
       if (i > 0) json += ",";
       json += "{\"t\":\"";
@@ -1071,8 +1096,8 @@ void logTemperatureHistory() {
   struct tm now;
   if (!getLocalTime(&now, 0)) return;
 
-  // Check if current minute is 0, 15, 30, or 45 and hasn't been logged yet this minute
-  if ((now.tm_min % 15 == 0) && (now.tm_min != lastLoggedMinute)) {
+  // Check if current minute is a multiple of 5 (00, 05, 10, ...) and hasn't been logged yet
+  if ((now.tm_min % 5 == 0) && (now.tm_min != lastLoggedMinute)) {
     lastLoggedMinute = now.tm_min;
 
     snprintf(tempHistory[historyHead].timeStr, sizeof(tempHistory[historyHead].timeStr), "%02d:%02d", now.tm_hour, now.tm_min);
